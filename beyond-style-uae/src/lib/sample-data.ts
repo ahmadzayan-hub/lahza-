@@ -108,14 +108,9 @@ export const SAMPLE_PRODUCTS: ProductDTO[] = [
   },
 ];
 
-/**
- * Pair offer eligibility — buying two of the same qualifying piece drops the
- * subtotal for that line to the pair price. Aligned with the active campaign:
- * one bracelet AED 79, two bracelets AED 129.
- */
-export const PAIR_OFFERS: Record<string, { qty: number; priceAed: number }> = {
-  p1: { qty: 2, priceAed: 129 },
-};
+// Pair-offer rules live in lib/pricing so the API charges exactly what
+// the storefront displays; re-exported here for existing imports.
+export { PAIR_OFFERS } from "@/lib/pricing";
 
 // No fake reviews. The site shows real reviews only — when none exist, the UI
 // reads "Be the first to review". Keep this seed empty intentionally.

@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { and, eq, gte, sql } from "drizzle-orm";
+import { and, eq, gte, inArray, sql } from "drizzle-orm";
 import { db, schema } from "@/db";
 import { computeShipping } from "@/lib/shipping";
+import { priceOrderLine, type PricedLine } from "@/lib/pricing";
 import { sendWhatsApp } from "@/api/notify";
 import type { OrderInput } from "@/schemas/product";
 
@@ -11,6 +12,16 @@ export interface CreatedOrder {
   subtotalAed: number;
   shippingAed: number;
   totalAed: number;
+  /** Server-priced lines actually charged (catalogue + pair offers). */
+  items: PricedLine[];
+}
+
+/** Thrown when an item is not an active product in the server catalogue. */
+export class UnknownProductError extends Error {
+  constructor(public productId: string) {
+    super(`Unknown or inactive product ${productId}`);
+    this.name = "UnknownProductError";
+  }
 }
 
 /** Thrown when an item can't be reserved because stock is too low. */
@@ -28,12 +39,31 @@ async function sendCodVerification(order: CreatedOrder, input: OrderInput): Prom
 }
 
 /**
- * Create an order. Server recomputes totals from item prices (never trusts the
- * client), reserves stock atomically (rejecting oversells), and forces COD into
+ * Create an order. Every line is re-priced server-side from the products
+ * catalogue (plus pair offers in lib/pricing); any client-supplied
+ * priceAed is ignored, and unknown/inactive products are rejected.
+ * Reserves stock atomically (rejecting oversells) and forces COD into
  * pending_verification. Card orders start at pending_payment.
  */
 export async function createOrder(input: OrderInput): Promise<CreatedOrder> {
-  const subtotal = input.items.reduce((sum, i) => sum + i.priceAed * i.qty, 0);
+  const ids = [...new Set(input.items.map((i) => i.productId))];
+  const catalogue = await db
+    .select()
+    .from(schema.products)
+    .where(inArray(schema.products.id, ids));
+  const byId = new Map(catalogue.map((p) => [p.id, p]));
+
+  const items: PricedLine[] = input.items.flatMap((i) => {
+    const product = byId.get(i.productId);
+    const unitPrice = product ? Number(product.priceAed) : NaN;
+    if (!product || !product.active || !Number.isFinite(unitPrice) || unitPrice <= 0) {
+      throw new UnknownProductError(i.productId);
+    }
+    return priceOrderLine(i.productId, i.qty, Math.round(unitPrice * 100) / 100);
+  });
+
+  const subtotal =
+    Math.round(items.reduce((sum, i) => sum + i.priceAed * i.qty, 0) * 100) / 100;
   const { shippingAed } = computeShipping(subtotal);
   const total = subtotal + shippingAed;
 
@@ -47,12 +77,13 @@ export async function createOrder(input: OrderInput): Promise<CreatedOrder> {
     subtotalAed: subtotal,
     shippingAed,
     totalAed: total,
+    items,
   };
 
   await db.transaction(async (tx) => {
     // Conditional decrement guarantees we never oversell under concurrency:
     // the WHERE stock >= qty fails to match (affectedRows = 0) when too low.
-    for (const item of input.items) {
+    for (const item of items) {
       const res = await tx
         .update(schema.products)
         .set({ stock: sql`${schema.products.stock} - ${item.qty}` })
@@ -71,7 +102,7 @@ export async function createOrder(input: OrderInput): Promise<CreatedOrder> {
       subtotalAed: subtotal.toFixed(2),
       shippingAed: shippingAed.toFixed(2),
       totalAed: total.toFixed(2),
-      items: input.items,
+      items,
       verificationSentAt: input.paymentMethod === "cod" ? new Date() : null,
     });
   });

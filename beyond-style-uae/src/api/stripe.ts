@@ -28,7 +28,8 @@ export async function createCheckoutSession(params: {
   orderId: string;
   items: CheckoutLine[];
   shippingAed: number;
-  origin: string;
+  /** Pinned PUBLIC_BASE_URL — never a request-supplied Origin. */
+  baseUrl: string;
 }): Promise<{ id: string; url: string }> {
   const stripe = getStripe();
 
@@ -50,8 +51,8 @@ export async function createCheckoutSession(params: {
     // Reconciled back to the order by the webhook.
     client_reference_id: params.orderId,
     metadata: { orderId: params.orderId },
-    success_url: `${params.origin}/thank-you?order=${params.orderId}`,
-    cancel_url: `${params.origin}/checkout`,
+    success_url: `${params.baseUrl}/thank-you?order=${params.orderId}`,
+    cancel_url: `${params.baseUrl}/checkout`,
   });
 
   if (!session.url) throw new Error("Stripe did not return a checkout URL");
