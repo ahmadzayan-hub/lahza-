@@ -76,4 +76,28 @@ describe("api integration (no DB)", () => {
     });
     expect(res.status).toBe(400);
   });
+
+  it("CORS only allows allowlisted origins (no wildcard)", async () => {
+    process.env.CORS_ALLOWED_ORIGINS = "https://shop.example.com";
+    delete process.env.PUBLIC_BASE_URL;
+    try {
+      const preflight = (origin: string) =>
+        app.request("/api/orders", {
+          method: "OPTIONS",
+          headers: {
+            Origin: origin,
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "content-type",
+          },
+        });
+      const allowed = await preflight("https://shop.example.com");
+      expect(allowed.headers.get("access-control-allow-origin")).toBe(
+        "https://shop.example.com",
+      );
+      const denied = await preflight("https://evil.example.com");
+      expect(denied.headers.get("access-control-allow-origin")).toBeNull();
+    } finally {
+      delete process.env.CORS_ALLOWED_ORIGINS;
+    }
+  });
 });

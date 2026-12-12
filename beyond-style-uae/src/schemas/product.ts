@@ -110,7 +110,10 @@ export const orderInputSchema = z.object({
       z.object({
         productId: z.string().min(1),
         qty: z.number().int().positive(),
-        priceAed: z.number().positive(),
+        // Accepted for backward compatibility with older clients but
+        // IGNORED: the server re-prices every line from the products
+        // catalogue (src/api/payment.ts). Never trust this value.
+        priceAed: z.number().positive().optional(),
       }),
     )
     .min(1),

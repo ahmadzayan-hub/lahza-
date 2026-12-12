@@ -9,7 +9,12 @@ import {
   productInputSchema,
   productUpdateSchema,
 } from "@/schemas/product";
-import { createOrder, InsufficientStockError, restockOrder } from "@/api/payment";
+import {
+  createOrder,
+  InsufficientStockError,
+  restockOrder,
+  UnknownProductError,
+} from "@/api/payment";
 import { createCheckoutSession, getStripe, stripeConfigured } from "@/api/stripe";
 import { audit, resolveActor } from "@/api/admin-auth";
 import { sendAbandonedCartNudge } from "@/api/notify";
@@ -21,7 +26,46 @@ type Variables = { actor: string };
 // prefix so the same app matches in both environments.
 export const app = new Hono<{ Variables: Variables }>();
 
-app.use("/api/*", cors());
+/**
+ * CORS allowlist from CORS_ALLOWED_ORIGINS (comma-separated exact origins,
+ * e.g. "https://beyondstyle.ae,https://www.beyondstyle.ae"). The origin
+ * of PUBLIC_BASE_URL is always allowed. When neither is set, no
+ * cross-origin browser access is granted (same-origin still works) —
+ * restrictive by default instead of the previous wildcard.
+ */
+function allowedOrigins(): Set<string> {
+  const origins = new Set<string>();
+  for (const entry of (process.env.CORS_ALLOWED_ORIGINS ?? "").split(",")) {
+    const origin = entry.trim().replace(/\/+$/, "");
+    if (origin) origins.add(origin);
+  }
+  const base = publicBaseUrl();
+  if (base) origins.add(new URL(base).origin);
+  return origins;
+}
+
+/**
+ * Pinned public base URL for Stripe success/cancel redirects. Returns
+ * null when PUBLIC_BASE_URL is unset or not an http(s) URL, so card
+ * checkout fails closed instead of trusting a request Origin header.
+ */
+function publicBaseUrl(): string | null {
+  const raw = process.env.PUBLIC_BASE_URL?.trim().replace(/\/+$/, "");
+  if (!raw) return null;
+  try {
+    const url = new URL(raw);
+    return url.protocol === "https:" || url.protocol === "http:" ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+app.use(
+  "/api/*",
+  cors({
+    origin: (origin) => (origin && allowedOrigins().has(origin) ? origin : undefined),
+  }),
+);
 
 // Any unhandled exception (e.g. the database being unreachable) returns clean
 // JSON instead of leaking a stack trace as a plain-text 500 — safer for a
@@ -71,6 +115,12 @@ app.post("/api/orders", zValidator("json", orderInputSchema), async (c) => {
   if (input.paymentMethod === "card" && !stripeConfigured()) {
     return c.json({ error: "card_payments_unavailable" }, 503);
   }
+  // Success/cancel URLs are pinned to PUBLIC_BASE_URL, never the
+  // request Origin header (attacker-controlled).
+  const baseUrl = input.paymentMethod === "card" ? publicBaseUrl() : null;
+  if (input.paymentMethod === "card" && !baseUrl) {
+    return c.json({ error: "checkout_not_configured" }, 503);
+  }
 
   let order;
   try {
@@ -79,11 +129,14 @@ app.post("/api/orders", zValidator("json", orderInputSchema), async (c) => {
     if (err instanceof InsufficientStockError) {
       return c.json({ error: "out_of_stock", productId: err.productId }, 409);
     }
+    if (err instanceof UnknownProductError) {
+      return c.json({ error: "unknown_product", productId: err.productId }, 400);
+    }
     throw err;
   }
 
   if (input.paymentMethod === "card") {
-    const ids = input.items.map((i) => i.productId);
+    const ids = order.items.map((i) => i.productId);
     const products = ids.length
       ? await db.select().from(schema.products).where(inArray(schema.products.id, ids))
       : [];
@@ -92,8 +145,9 @@ app.post("/api/orders", zValidator("json", orderInputSchema), async (c) => {
     const session = await createCheckoutSession({
       orderId: order.id,
       shippingAed: order.shippingAed,
-      origin: c.req.header("origin") ?? process.env.PUBLIC_BASE_URL ?? "http://localhost:5173",
-      items: input.items.map((i) => ({
+      baseUrl: baseUrl as string,
+      // Server-priced lines from createOrder — never client prices.
+      items: order.items.map((i) => ({
         name: nameById.get(i.productId) ?? "Beyond Style item",
         priceAed: i.priceAed,
         qty: i.qty,
